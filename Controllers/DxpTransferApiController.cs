@@ -78,7 +78,7 @@ public class DxpTransferApiController : ControllerBase
         var job = new TransferJob { Total = total };
         _jobs[jobId] = job;
 
-        var sourceEnvironmentName = DetectSourceEnvironment();
+        var sourceBaseUrl = RequestBaseUrl();
 
         _ = Task.Run(async () =>
         {
@@ -90,7 +90,7 @@ public class DxpTransferApiController : ControllerBase
                     request.ContentId,
                     request.TargetEnvironment,
                     request.IncludeChildren,
-                    sourceEnvironmentName,
+                    sourceBaseUrl,
                     request.TransferStatus ?? "Published",
                     request.Plan,
                     onItemComplete: () => Interlocked.Increment(ref job.Completed),
@@ -148,9 +148,9 @@ public class DxpTransferApiController : ControllerBase
         return nodes.Sum(n => 1 + CountNodes(n.Children));
     }
 
-    private string DetectSourceEnvironment()
+    private string RequestBaseUrl()
     {
-        var host = _httpContextAccessor.HttpContext?.Request.Host.Host ?? string.Empty;
-        return _settingsService.Get().DetectByHost(host)?.Name;
+        var req = _httpContextAccessor.HttpContext?.Request;
+        return req == null ? string.Empty : $"{req.Scheme}://{req.Host}";
     }
 }

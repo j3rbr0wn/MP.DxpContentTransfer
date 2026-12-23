@@ -17,8 +17,21 @@ using static DxpContentTransfer.Services.JsonVisitors;
 
 namespace DxpContentTransfer.Services;
 
-public class ContentTransferService : IContentTransferService
+public partial class ContentTransferService : IContentTransferService
 {
+    private const string ContentTypeKey = "contentType";
+    private const string ValueKey = "value";
+    private const string PublishedStatus = "Published";
+    private const string StatusKey = "status";
+    private const string LanguageKey = "language";
+    private const string PropertyDataTypeKey = "propertyDataType";
+    private const string ContentLinkKey = "contentLink";
+    private const string GuidValueKey = "guidValue";
+    private const string ParentLinkKey = "parentLink";
+    private const string RouteSegmentKey = "routeSegment";
+    private const string ContentAssetsPath = "/contentassets/";
+    private const string GlobalAssetsPath = "/globalassets/";
+
     private readonly IDxpSettingsService _settingsService;
     private readonly IEnvironmentTokenService _tokenService;
     private readonly CmaClient _cma;
@@ -33,7 +46,7 @@ public class ContentTransferService : IContentTransferService
 
     // Bumped whenever behaviour changes, and logged at the start of every pre-check/transfer so the
     // running build can be confirmed from the logs. Keep in sync with the package version.
-    private const string BuildMarker = "0.10.0 (transfer-only)";
+    private const string BuildMarker = "1.0.0";
 
     public ContentTransferService(
         IDxpSettingsService settingsService,
@@ -57,16 +70,16 @@ public class ContentTransferService : IContentTransferService
 
     public async Task<PreCheckResult> PreCheckAsync(
         string contentId,
-        string targetEnvironmentName,
+        string targetEnvironment,
         bool includeChildren,
         bool overwriteMatchingIds)
     {
         _logger.LogInformation("DXP Content Transfer pre-check — build {Build}", BuildMarker);
         var settings = _settingsService.Get();
-        var target = ResolveEnvironment(settings, targetEnvironmentName);
+        var target = settings.FindTarget(targetEnvironment);
 
         if (target == null || !target.IsConfigured)
-            return new PreCheckResult { Success = false, ErrorMessage = $"Target environment '{targetEnvironmentName}' is not configured." };
+            return new PreCheckResult { Success = false, ErrorMessage = $"Target environment '{targetEnvironment}' is not configured." };
 
         var contentRef = ParseContentReference(contentId);
         if (contentRef == ContentReference.EmptyReference)
@@ -86,7 +99,7 @@ public class ContentTransferService : IContentTransferService
             {
                 IContent content = null;
                 try { if (!ContentReference.IsNullOrEmpty(itemRef)) content = _contentLoader.Get<IContent>(itemRef, LanguageSelector.AutoDetect(true)); }
-                catch (Exception ex) { _logger.LogDebug("Pre-check: could not load content {Ref}: {Error}", itemRef, ex.Message); }
+                catch (Exception ex) { _logger.LogDebug(ex, "Pre-check: could not load content {Ref}", itemRef); }
 
                 Guid? directParentSourceGuid = null;
                 string directParentName = null;
@@ -98,7 +111,7 @@ public class ContentTransferService : IContentTransferService
                         directParentSourceGuid = parent.ContentGuid;
                         directParentName = parent.Name;
                     }
-                    catch (Exception ex) { _logger.LogDebug("Pre-check: could not load parent of {Ref}: {Error}", itemRef, ex.Message); }
+                    catch (Exception ex) { _logger.LogDebug(ex, "Pre-check: could not load parent of {Ref}", itemRef); }
                 }
 
                 var ancestorsWithUrls = new List<(IContent ancestor, string url)>();
@@ -108,7 +121,10 @@ public class ContentTransferService : IContentTransferService
                     {
                         string url = null;
                         try { url = _urlResolver.GetUrl(a.ContentLink); }
-                        catch { }
+                        catch
+                        {
+                            // the URL is display-only: ignore a resolution failure
+                        }
                         ancestorsWithUrls.Add((a, url));
                     }
                 }
@@ -129,9 +145,8 @@ public class ContentTransferService : IContentTransferService
         var availableLanguages = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         foreach (var ctx in itemContexts)
             if (ctx.content is ILocalizable localizable && localizable.ExistingLanguages != null)
-                foreach (var culture in localizable.ExistingLanguages)
-                    if (culture != null && !string.IsNullOrEmpty(culture.Name))
-                        availableLanguages[culture.Name] = culture.EnglishName;
+                foreach (var culture in localizable.ExistingLanguages.Where(c => c != null && !string.IsNullOrEmpty(c.Name)))
+                    availableLanguages[culture.Name] = culture.EnglishName;
 
         // All IContentLoader work done — now safe to await.
         string targetToken;
@@ -174,6 +189,24 @@ public class ContentTransferService : IContentTransferService
         return result;
     }
 
+    private static string BuildExistingItemNote(bool hasParent, bool isRootFallback, string parentPath)
+    {
+        if (!hasParent)
+            return "Exists on target — overwrite off, but parent could not be resolved on target.";
+        if (isRootFallback)
+            return "Exists on target — overwrite off. Parent not found, will create as new copy under site root (unpublished).";
+        return $"Exists on target — overwrite off, will create as new copy under '{parentPath}'.";
+    }
+
+    private static string BuildNewItemNote(bool hasParent, bool isRootFallback, string parentPath)
+    {
+        if (!hasParent)
+            return "Does not exist on target and site root could not be resolved.";
+        if (isRootFallback)
+            return "Does not exist on target and parent not found — will be created under site root (unpublished).";
+        return $"Does not exist on target — will be created under '{parentPath}'.";
+    }
+
     // Scans a page, block, or inline PropertyBlock's properties to build the nested dependency
     // tree shown in the plan. Accepts IContentData so it can recurse into PropertyBlock values
     // (inline blocks have no GUID and don't implement IContent).
@@ -187,12 +220,12 @@ public class ContentTransferService : IContentTransferService
         {
             if (prop is PropertyContentArea area && area.Value is ContentArea contentArea)
             {
-                foreach (var areaItem in contentArea.Items)
+                foreach (var areaItemLink in contentArea.Items.Select(i => i.ContentLink))
                 {
                     try
                     {
-                        if (IsSystemContentReference(areaItem.ContentLink)) continue;
-                        var child = _contentLoader.Get<IContent>(areaItem.ContentLink, LanguageSelector.AutoDetect(true));
+                        if (IsSystemContentReference(areaItemLink)) continue;
+                        var child = _contentLoader.Get<IContent>(areaItemLink, LanguageSelector.AutoDetect(true));
                         if (!seen.Add(child.ContentGuid)) continue;
                         if (child is IContentMedia)
                         {
@@ -209,7 +242,10 @@ public class ContentTransferService : IContentTransferService
                             nodes.Add(blockNode);
                         }
                     }
-                    catch { }
+                    catch
+                    {
+                        // unresolvable reference: skip it in the dependency scan
+                    }
                 }
             }
             else if (prop is PropertyContentReference cref && !ContentReference.IsNullOrEmpty(cref.ContentLink))
@@ -225,7 +261,10 @@ public class ContentTransferService : IContentTransferService
                     else if (child is PageData)
                         nodes.Add(new DependencyNode { Name = child.Name, NodeType = "Page", ContentGuid = child.ContentGuid.ToString("D") });
                 }
-                catch { }
+                catch
+                {
+                    // unresolvable reference: skip it in the dependency scan
+                }
             }
             else if (prop is PropertyContentReferenceList crefList && crefList.Value is IList<ContentReference> crefListItems)
             {
@@ -241,7 +280,10 @@ public class ContentTransferService : IContentTransferService
                         else if (child is PageData)
                             nodes.Add(new DependencyNode { Name = child.Name, NodeType = "Page", ContentGuid = child.ContentGuid.ToString("D") });
                     }
-                    catch { }
+                    catch
+                    {
+                        // unresolvable reference: skip it in the dependency scan
+                    }
                 }
             }
             else if (prop.Value is BlockData inlineBlock)
@@ -253,7 +295,10 @@ public class ContentTransferService : IContentTransferService
                     var innerNodes = ScanContentDependencies(inlineBlock, seen);
                     nodes.AddRange(innerNodes);
                 }
-                catch { }
+                catch
+                {
+                    // unresolvable reference: skip it in the dependency scan
+                }
             }
         }
 
@@ -288,7 +333,7 @@ public class ContentTransferService : IContentTransferService
             }
             catch (Exception ex)
             {
-                _logger.LogDebug("Pre-check XHTML read failed for '{Content}'.{Prop}({Type}): {Error}", contentName, prop.Name, typeName, ex.Message);
+                _logger.LogDebug(ex, "Pre-check XHTML read failed for '{Content}'.{Prop}({Type})", contentName, prop.Name, typeName);
             }
 
             _logger.LogDebug("Pre-check XHTML prop '{Content}'.{Prop}({Type}): {Len} chars", contentName, prop.Name, typeName, html?.Length ?? -1);
@@ -302,7 +347,11 @@ public class ContentTransferService : IContentTransferService
                     if (fragment is not ContentFragment cf || cf.ContentGuid == Guid.Empty) continue;
                     if (!seenInlineUrls.Add("frag:" + cf.ContentGuid.ToString("D"))) continue;
                     string fragName = null;
-                    try { fragName = cf.GetContent()?.Name; } catch { }
+                    try { fragName = cf.GetContent()?.Name; }
+                    catch
+                    {
+                        // the fragment name is display-only: fall back to the guid
+                    }
                     nodes.Add(new DependencyNode
                     {
                         Name = fragName ?? cf.ContentGuid.ToString("D"),
@@ -313,7 +362,7 @@ public class ContentTransferService : IContentTransferService
 
             if (string.IsNullOrEmpty(html)) continue;
 
-            foreach (Match m in Regex.Matches(html, @"(?:src|href)=""([^""]+)""", RegexOptions.IgnoreCase))
+            foreach (Match m in InlineAssetUrlRegex().Matches(html))
             {
                 var src = m.Groups[1].Value;
                 var srcPath = src.Split('?')[0];
@@ -329,13 +378,16 @@ public class ContentTransferService : IContentTransferService
                         if (linked is IContentMedia media)
                             nodes.Add(new DependencyNode { Name = media.Name ?? srcPath, NodeType = "InlineImage" });
                     }
-                    catch { }
+                    catch
+                    {
+                        // unresolvable reference: skip it in the dependency scan
+                    }
                     continue;
                 }
 
-                if (!src.Contains("/contentassets/", StringComparison.OrdinalIgnoreCase) &&
-                    !src.Contains("/globalassets/",  StringComparison.OrdinalIgnoreCase) &&
-                    !src.Contains("/EPiServer/",     StringComparison.OrdinalIgnoreCase))
+                if (!src.Contains(ContentAssetsPath, StringComparison.OrdinalIgnoreCase) &&
+                    !src.Contains(GlobalAssetsPath, StringComparison.OrdinalIgnoreCase) &&
+                    !src.Contains("/EPiServer/", StringComparison.OrdinalIgnoreCase))
                     continue;
                 if (!seenInlineUrls.Add(srcPath)) continue;
                 var filename = Path.GetFileName(srcPath.TrimEnd('/'));
@@ -433,11 +485,7 @@ public class ContentTransferService : IContentTransferService
                 TargetParentGuid = parentGuid,
                 TargetParentPath = parentPath,
                 IsRootFallback = isRootFallback,
-                Notes = parentGuid.HasValue
-                    ? isRootFallback
-                        ? "Exists on target — overwrite off. Parent not found, will create as new copy under site root (unpublished)."
-                        : $"Exists on target — overwrite off, will create as new copy under '{parentPath}'."
-                    : "Exists on target — overwrite off, but parent could not be resolved on target."
+                Notes = BuildExistingItemNote(parentGuid.HasValue, isRootFallback, parentPath)
             };
         }
 
@@ -450,11 +498,7 @@ public class ContentTransferService : IContentTransferService
             TargetParentGuid = parentGuid,
             TargetParentPath = parentPath,
             IsRootFallback = isRootFallback,
-            Notes = parentGuid.HasValue
-                ? isRootFallback
-                    ? "Does not exist on target and parent not found — will be created under site root (unpublished)."
-                    : $"Does not exist on target — will be created under '{parentPath}'."
-                : "Does not exist on target and site root could not be resolved."
+            Notes = BuildNewItemNote(parentGuid.HasValue, isRootFallback, parentPath)
         };
     }
 
@@ -543,18 +587,18 @@ public class ContentTransferService : IContentTransferService
         {
             using var doc = JsonDocument.Parse(json);
             var root = doc.RootElement;
-            var element = root.ValueKind == JsonValueKind.Array
-                ? (root.GetArrayLength() > 0 ? root[0] : (JsonElement?)null)
-                : root;
+            JsonElement? element = root;
+            if (root.ValueKind == JsonValueKind.Array)
+                element = root.GetArrayLength() > 0 ? root[0] : null;
             if (element is null) return null;
-            if (element.Value.TryGetProperty("contentLink", out var cl) &&
-                cl.TryGetProperty("guidValue", out var guidProp) &&
+            if (element.Value.TryGetProperty(ContentLinkKey, out var cl) &&
+                cl.TryGetProperty(GuidValueKey, out var guidProp) &&
                 Guid.TryParse(guidProp.GetString(), out var guid))
                 return guid;
         }
         catch (Exception ex)
         {
-            _logger.LogDebug("Could not parse content response for {Url}: {Error}", relativeUrl, ex.Message);
+            _logger.LogDebug(ex, "Could not parse content response for {Url}", relativeUrl);
         }
         _logger.LogDebug("URL lookup response had no guidValue for {Url}", relativeUrl);
         return null;
@@ -564,24 +608,24 @@ public class ContentTransferService : IContentTransferService
 
     public async Task<TransferResult> TransferAsync(
         string contentId,
-        string targetEnvironmentName,
+        string targetEnvironment,
         bool includeChildren,
-        string sourceEnvironmentName,
-        string transferStatus = "Published",
+        string sourceBaseUrl,
+        string transferStatus = PublishedStatus,
         List<PreCheckItemResult> plan = null,
         Action onItemComplete = null,
         IReadOnlyCollection<string> selectedLanguages = null)
     {
         _logger.LogInformation("DXP Content Transfer starting — build {Build}", BuildMarker);
         var settings = _settingsService.Get();
-        var target = ResolveEnvironment(settings, targetEnvironmentName);
-        var source = ResolveEnvironment(settings, sourceEnvironmentName);
+        var target = settings.FindTarget(targetEnvironment);
+        var source = settings.GetSource(sourceBaseUrl);
 
         if (target == null || !target.IsConfigured)
-            return new TransferResult { Success = false, ErrorMessage = $"Target environment '{targetEnvironmentName}' is not configured." };
+            return new TransferResult { Success = false, ErrorMessage = $"Target environment '{targetEnvironment}' is not configured." };
 
         if (source == null || !source.IsConfigured)
-            return new TransferResult { Success = false, ErrorMessage = $"Source environment '{sourceEnvironmentName}' is not configured. Ensure credentials are saved in settings." };
+            return new TransferResult { Success = false, ErrorMessage = $"Source environment credentials are not configured. Save the source client key and secret in settings." };
 
         var contentRef = ParseContentReference(contentId);
         if (contentRef == ContentReference.EmptyReference)
@@ -593,7 +637,7 @@ public class ContentTransferService : IContentTransferService
             {
                 IContent content = null;
                 try { content = _contentLoader.Get<IContent>(itemRef, LanguageSelector.AutoDetect(true)); }
-                catch (Exception ex) { _logger.LogDebug("Transfer: could not load content {Ref}: {Error}", itemRef, ex.Message); }
+                catch (Exception ex) { _logger.LogDebug(ex, "Transfer: could not load content {Ref}", itemRef); }
 
                 string contentName = null;
                 Guid sourceGuid = Guid.Empty;
@@ -608,7 +652,10 @@ public class ContentTransferService : IContentTransferService
                     {
                         string url = null;
                         try { url = _urlResolver.GetUrl(a.ContentLink); }
-                        catch { }
+                        catch
+                        {
+                            // the URL is display-only: ignore a resolution failure
+                        }
                         ancestorsWithUrls.Add((a, url));
                     }
                 }
@@ -633,7 +680,7 @@ public class ContentTransferService : IContentTransferService
                 if (specific.Count > 0) cultureSpecificByType[ct.Name] = specific;
             }
         }
-        catch (Exception ex) { _logger.LogWarning("Could not pre-load culture-specific property map: {Error}", ex.Message); }
+        catch (Exception ex) { _logger.LogWarning(ex, "Could not pre-load culture-specific property map"); }
 
         // An image content-type name for the asset-folder probe (uploading a tiny image makes Optimizely
         // create+attach a content's "For This Page" folder, which page-local blocks must be parented by).
@@ -646,7 +693,7 @@ public class ContentTransferService : IContentTransferService
                          ?? modelTypes.FirstOrDefault(ct => typeof(ImageData).IsAssignableFrom(ct.ModelType))?.Name;
             _logger.LogDebug("Asset-folder probe image type: {Type}", imageTypeName ?? "(none found)");
         }
-        catch (Exception ex) { _logger.LogDebug("Could not resolve an image content type for asset-folder probing: {Error}", ex.Message); }
+        catch (Exception ex) { _logger.LogDebug(ex, "Could not resolve an image content type for asset-folder probing"); }
 
         var languagePlan = new LanguagePlan
         {
@@ -747,7 +794,7 @@ public class ContentTransferService : IContentTransferService
                                 }
                                 node[property] = JsonNode.Parse(patchJson);
                             }
-                            catch { _logger.LogWarning("Deferred patch: could not parse property '{Prop}' for {Guid}", property, grp.Key); }
+                            catch (Exception ex) { _logger.LogWarning(ex, "Deferred patch: could not parse property '{Prop}' for {Guid}", property, grp.Key); }
                         }
                         else
                         {
@@ -781,7 +828,7 @@ public class ContentTransferService : IContentTransferService
                 }
                 catch (Exception ex)
                 {
-                    _logger.LogWarning("Deferred patch failed for {Guid}: {Error}", grp.Key, ex.Message);
+                    _logger.LogWarning(ex, "Deferred patch failed for {Guid}", grp.Key);
                 }
             }
         }
@@ -801,7 +848,7 @@ public class ContentTransferService : IContentTransferService
         DxpEnvironmentConfig target,
         string targetToken,
         PreCheckItemResult planItem,
-        string transferStatus = "Published",
+        string transferStatus = PublishedStatus,
         Action onItemComplete = null,
         List<(Guid guid, string property, string json)> deferredPatches = null,
         LanguagePlan languagePlan = null)
@@ -847,7 +894,7 @@ public class ContentTransferService : IContentTransferService
             var targetId = await TransferItemCoreAsync(
                 sourceGuid, sourceJson, sourceBaseUrl, sourceToken,
                 target, targetToken, targetGuid, targetParentGuid,
-                (transferStatus == "CheckedOut") ? "CheckedOut" : "Published",
+                (transferStatus == "CheckedOut") ? "CheckedOut" : PublishedStatus,
                 visited, onItemComplete, deferredPatches, failedDependencyGuids, languagePlan);
 
             return new TransferItemResult
@@ -951,7 +998,7 @@ public class ContentTransferService : IContentTransferService
             }
             catch (Exception ex)
             {
-                _logger.LogWarning("Could not upload local media {Guid}: {Error}", refGuid, ex.Message);
+                _logger.LogWarning(ex, "Could not upload local media {Guid}", refGuid);
                 failedDependencyGuids?.Add(refGuid.ToString("D"));
                 if (await ExistsOnTargetAsync(refGuid, target, targetToken))
                     postIdMap[refGuid] = await GetTargetContentIdAsync(refGuid, target, targetToken);
@@ -977,12 +1024,12 @@ public class ContentTransferService : IContentTransferService
             var pathForLookup = XhtmlProcessor.NormalizeInlineImagePath(relPath);
             if (string.IsNullOrEmpty(pathForLookup) || !seenImagePaths.Add(pathForLookup)) continue;
 
-            var isContentAsset  = pathForLookup.StartsWith("/contentassets/", StringComparison.OrdinalIgnoreCase);
-            var isGlobalAsset   = pathForLookup.StartsWith("/globalassets/",  StringComparison.OrdinalIgnoreCase);
-            var isEpiServer     = pathForLookup.StartsWith("/EPiServer/",      StringComparison.OrdinalIgnoreCase)
-                               || pathForLookup.StartsWith("/episerver/",      StringComparison.OrdinalIgnoreCase);
-            var isPermanentLink = pathForLookup.StartsWith("/link/",           StringComparison.OrdinalIgnoreCase)
-                               && pathForLookup.EndsWith(".aspx",              StringComparison.OrdinalIgnoreCase);
+            var isContentAsset = pathForLookup.StartsWith(ContentAssetsPath, StringComparison.OrdinalIgnoreCase);
+            var isGlobalAsset = pathForLookup.StartsWith(GlobalAssetsPath, StringComparison.OrdinalIgnoreCase);
+            var isEpiServer = pathForLookup.StartsWith("/EPiServer/", StringComparison.OrdinalIgnoreCase)
+                               || pathForLookup.StartsWith("/episerver/", StringComparison.OrdinalIgnoreCase);
+            var isPermanentLink = pathForLookup.StartsWith("/link/", StringComparison.OrdinalIgnoreCase)
+                               && pathForLookup.EndsWith(".aspx", StringComparison.OrdinalIgnoreCase);
             if (!isContentAsset && !isGlobalAsset && !isEpiServer && !isPermanentLink) continue;
 
             Guid? imageGuid = null;
@@ -1041,13 +1088,13 @@ public class ContentTransferService : IContentTransferService
             // The CDV by-GUID response always returns the clean canonical path.
             var canonicalPath = await GetSourceContentUrlAsync(imageGuid.Value, sourceBaseUrl, sourceToken);
             var isActuallyGlobal = !string.IsNullOrEmpty(canonicalPath)
-                && canonicalPath.StartsWith("/globalassets/", StringComparison.OrdinalIgnoreCase);
+                && canonicalPath.StartsWith(GlobalAssetsPath, StringComparison.OrdinalIgnoreCase);
 
             Guid imgParentGuid;
             if (isActuallyGlobal)
             {
                 var lastSlash = canonicalPath.LastIndexOf('/');
-                var folderPath = lastSlash > 0 ? canonicalPath[..(lastSlash + 1)] : "/globalassets/";
+                var folderPath = lastSlash > 0 ? canonicalPath[..(lastSlash + 1)] : GlobalAssetsPath;
                 imgParentGuid = await EnsureGlobalAssetFolderPathAsync(folderPath, sourceBaseUrl, sourceToken, target, targetToken) ?? targetGuid;
             }
             else
@@ -1080,7 +1127,7 @@ public class ContentTransferService : IContentTransferService
             }
             catch (Exception ex)
             {
-                _logger.LogWarning("Could not upload XHTML asset {Guid}: {Error}", imageGuid.Value, ex.Message);
+                _logger.LogWarning(ex, "Could not upload XHTML asset {Guid}", imageGuid.Value);
                 failedDependencyGuids?.Add(imageGuid.Value.ToString("D"));
                 onItemComplete?.Invoke();
             }
@@ -1148,9 +1195,9 @@ public class ContentTransferService : IContentTransferService
         LanguagePlan languagePlan)
     {
         var refGuids = ExtractContentReferenceGuids(json);
-        foreach (var frag in XhtmlProcessor.ExtractXhtmlContentFragments(json))
-            if (frag.Guid != Guid.Empty && !refGuids.Contains(frag.Guid))
-                refGuids.Add(frag.Guid);
+        foreach (var fragGuid in XhtmlProcessor.ExtractXhtmlContentFragments(json).Select(f => f.Guid))
+            if (fragGuid != Guid.Empty && !refGuids.Contains(fragGuid))
+                refGuids.Add(fragGuid);
 
         foreach (var refGuid in refGuids)
         {
@@ -1200,10 +1247,10 @@ public class ContentTransferService : IContentTransferService
                     {
                         // Try to resolve the canonical path and recreate the folder hierarchy
                         var canonicalUrl = await GetSourceContentUrlAsync(refGuid, sourceBaseUrl, sourceToken);
-                        if (!string.IsNullOrEmpty(canonicalUrl) && canonicalUrl.StartsWith("/globalassets/", StringComparison.OrdinalIgnoreCase))
+                        if (!string.IsNullOrEmpty(canonicalUrl) && canonicalUrl.StartsWith(GlobalAssetsPath, StringComparison.OrdinalIgnoreCase))
                         {
                             var lastSlash = canonicalUrl.LastIndexOf('/');
-                            var folderPath = lastSlash > 0 ? canonicalUrl[..(lastSlash + 1)] : "/globalassets/";
+                            var folderPath = lastSlash > 0 ? canonicalUrl[..(lastSlash + 1)] : GlobalAssetsPath;
                             mediaParentGuid = await EnsureGlobalAssetFolderPathAsync(folderPath, sourceBaseUrl, sourceToken, target, targetToken) ?? targetGuid;
                         }
                         else
@@ -1218,7 +1265,7 @@ public class ContentTransferService : IContentTransferService
                     }
                     catch (Exception ex)
                     {
-                        _logger.LogWarning("Could not upload global media {Guid}: {Error}", refGuid, ex.Message);
+                        _logger.LogWarning(ex, "Could not upload global media {Guid}", refGuid);
                         failedDependencyGuids?.Add(refGuid.ToString("D"));
                         if (await ExistsOnTargetAsync(refGuid, target, targetToken))
                             idMap[refGuid] = await GetTargetContentIdAsync(refGuid, target, targetToken);
@@ -1253,7 +1300,7 @@ public class ContentTransferService : IContentTransferService
             }
             catch (Exception ex)
             {
-                _logger.LogWarning("Could not transfer block {Guid}: {Error}", refGuid, ex.Message);
+                _logger.LogWarning(ex, "Could not transfer block {Guid}", refGuid);
                 failedDependencyGuids?.Add(refGuid.ToString("D"));
                 if (await ExistsOnTargetAsync(refGuid, target, targetToken))
                     idMap[refGuid] = await GetTargetContentIdAsync(refGuid, target, targetToken);
@@ -1293,7 +1340,7 @@ public class ContentTransferService : IContentTransferService
             }
             catch (Exception ex)
             {
-                _logger.LogWarning("Could not transfer local block {Guid}: {Error}", refGuid, ex.Message);
+                _logger.LogWarning(ex, "Could not transfer local block {Guid}", refGuid);
                 failedDependencyGuids?.Add(refGuid.ToString("D"));
                 if (await ExistsOnTargetAsync(refGuid, target, targetToken))
                     ids[refGuid] = await GetTargetContentIdAsync(refGuid, target, targetToken);
@@ -1320,7 +1367,7 @@ public class ContentTransferService : IContentTransferService
                 _logger.LogDebug("Mapped content-asset folder {Source} → {Target}", sourceFolder.Value, targetFolder.Value);
             }
         }
-        catch (Exception ex) { _logger.LogDebug("Could not map content-asset folder for {Guid}: {Error}", mediaGuid, ex.Message); }
+        catch (Exception ex) { _logger.LogDebug(ex, "Could not map content-asset folder for {Guid}", mediaGuid); }
     }
 
     // A 1×1 transparent PNG, uploaded purely to make Optimizely create a content's asset folder.
@@ -1349,9 +1396,9 @@ public class ContentTransferService : IContentTransferService
                 var probeJson = new JsonObject
                 {
                     ["name"] = "__dxp-assetfolder-probe.png",
-                    ["contentType"] = new JsonArray(languagePlan.ImageTypeName),
-                    ["parentLink"] = new JsonObject { ["guidValue"] = ownerGuid.ToString() },
-                    ["status"] = "Published"
+                    [ContentTypeKey] = new JsonArray(languagePlan.ImageTypeName),
+                    [ParentLinkKey] = new JsonObject { [GuidValueKey] = ownerGuid.ToString() },
+                    [StatusKey] = PublishedStatus
                 }.ToJsonString();
 
                 var resp = await _cma.PutAssetBytesAsync(target.BaseUrl, token, probeGuid, probeJson, ProbePng, "__dxp-assetfolder-probe.png", "image/png", "asset-folder probe");
@@ -1367,7 +1414,7 @@ public class ContentTransferService : IContentTransferService
                     _logger.LogWarning("Asset-folder probe for {Owner} failed ({Status}): {Body}", ownerGuid, (int)resp.Status, resp.Body);
                 }
             }
-            catch (Exception ex) { _logger.LogWarning("Asset-folder probe for {Owner} errored: {Error}", ownerGuid, ex.Message); }
+            catch (Exception ex) { _logger.LogWarning(ex, "Asset-folder probe for {Owner} errored", ownerGuid); }
         }
 
         languagePlan.AssetFolderCache[ownerGuid] = folder;
@@ -1418,7 +1465,7 @@ public class ContentTransferService : IContentTransferService
                         idMap[mediaGuid] = (await WriteAssetToTargetAsync(mediaGuid, mediaJson, BuildMinimalAssetJson(mediaJson, targetGuid), sourceToken, target, targetToken)).id;
                         await CaptureFolderMappingAsync(mediaGuid, mediaJson, target, targetToken, languagePlan);
                     }
-                    catch (Exception ex) { _logger.LogWarning("Could not upload branch media {Guid}: {Error}", mediaGuid, ex.Message); failedDependencyGuids?.Add(mediaGuid.ToString("D")); }
+                    catch (Exception ex) { _logger.LogWarning(ex, "Could not upload branch media {Guid}", mediaGuid); failedDependencyGuids?.Add(mediaGuid.ToString("D")); }
                 }
                 // Branch-only local blocks: now that media has mapped the folder, transfer them into it.
                 foreach (var (blockGuid, blockId) in await TransferDeferredLocalBlocksAsync(
@@ -1437,19 +1484,19 @@ public class ContentTransferService : IContentTransferService
             }
             catch (Exception ex)
             {
-                _logger.LogWarning("Could not transfer '{Lang}' branch of {Guid}: {Error}", lang, sourceGuid, ex.Message);
+                _logger.LogWarning(ex, "Could not transfer '{Lang}' branch of {Guid}", lang, sourceGuid);
             }
         }
     }
 
-    // The concrete (leaf) content type name from a CMA document's "contentType" array, used to look up
+    // The concrete (leaf) content type name from a CMA document's ContentTypeKey array, used to look up
     // its culture-specific property set. The array runs base → derived, so the last entry is concrete.
     private static string ExtractConcreteContentTypeName(string json)
     {
         try
         {
             using var doc = JsonDocument.Parse(json);
-            if (doc.RootElement.TryGetProperty("contentType", out var ct) && ct.ValueKind == JsonValueKind.Array)
+            if (doc.RootElement.TryGetProperty(ContentTypeKey, out var ct) && ct.ValueKind == JsonValueKind.Array)
             {
                 string last = null;
                 foreach (var item in ct.EnumerateArray())
@@ -1457,7 +1504,10 @@ public class ContentTransferService : IContentTransferService
                 return last;
             }
         }
-        catch { }
+        catch
+        {
+            // malformed or unexpected JSON: fall through to the default result
+        }
         return null;
     }
 
@@ -1466,8 +1516,8 @@ public class ContentTransferService : IContentTransferService
     private sealed class LanguagePlan
     {
         // null = transfer every language each item has; otherwise the (case-insensitive) set chosen.
-        public IReadOnlySet<string> Selected { get; init; }
-        public IReadOnlyDictionary<string, HashSet<string>> CultureSpecificByType { get; init; }
+        public HashSet<string> Selected { get; init; }
+        public Dictionary<string, HashSet<string>> CultureSpecificByType { get; init; }
             = new Dictionary<string, HashSet<string>>();
 
         // A media content-type name (discovered on the HTTP thread) used for the asset-folder probe,
@@ -1519,7 +1569,11 @@ public class ContentTransferService : IContentTransferService
                     if (child is BlockData || child is IContentMedia || child is ContentFolder) continue;
                     if (child is IVersionable versionable && versionable.Status != VersionStatus.Published) continue;
                     var sortIdx = 0;
-                    try { var psi = child.Property["PageSortIndex"]?.Value; if (psi != null) sortIdx = Convert.ToInt32(psi); } catch { }
+                    try { var psi = child.Property["PageSortIndex"]?.Value; if (psi != null) sortIdx = Convert.ToInt32(psi); }
+                    catch
+                    {
+                        // unreadable sort index: keep the default of 0
+                    }
                     pageChildren.Add((child.ContentLink, sortIdx));
                 }
                 foreach (var (childRef, _) in pageChildren.OrderBy(t => t.sortIndex))
@@ -1541,7 +1595,7 @@ public class ContentTransferService : IContentTransferService
     private static readonly string[] ReadOnlyProperties =
     [
         "existingLanguages", "masterLanguage", "saved", "created", "changed",
-        "contentLink", "parentLink", "url", "routeSegment", "previewUrl",
+        ContentLinkKey, ParentLinkKey, "url", RouteSegmentKey, "previewUrl",
         "publishedVersion", "statusReasons", "editUrl"
     ];
 
@@ -1551,7 +1605,7 @@ public class ContentTransferService : IContentTransferService
         if (node == null) return json;
         foreach (var key in ReadOnlyProperties)
         {
-            if (preserveParentLink && key == "parentLink") continue;
+            if (preserveParentLink && key == ParentLinkKey) continue;
             node.Remove(key);
         }
         // Strip environment-specific integer ids from every content reference throughout
@@ -1570,7 +1624,7 @@ public class ContentTransferService : IContentTransferService
         {
             // For content-reference objects keep only guidValue. id/workId are environment-specific
             // integers; url/providerName/expanded are source-server values that confuse the target.
-            if (obj.ContainsKey("guidValue"))
+            if (obj.ContainsKey(GuidValueKey))
                 foreach (var field in ContentRefEnvFields)
                     obj.Remove(field);
         });
@@ -1579,7 +1633,7 @@ public class ContentTransferService : IContentTransferService
     {
         var node = JsonNode.Parse(json)?.AsObject();
         if (node == null) return json;
-        node["status"] = status;
+        node[StatusKey] = status;
         return node.ToJsonString();
     }
 
@@ -1587,7 +1641,7 @@ public class ContentTransferService : IContentTransferService
     {
         var node = JsonNode.Parse(json)?.AsObject();
         if (node == null) return json;
-        node["parentLink"] = new JsonObject { ["guidValue"] = parentGuid.ToString() };
+        node[ParentLinkKey] = new JsonObject { [GuidValueKey] = parentGuid.ToString() };
         return node.ToJsonString();
     }
 
@@ -1599,7 +1653,7 @@ public class ContentTransferService : IContentTransferService
 
     // The branch language of a CMA document ("language.name"), or null.
     internal static string ExtractContentLanguage(string json) =>
-        ExtractLanguageObjectName(json, "language");
+        ExtractLanguageObjectName(json, LanguageKey);
 
     // The master/default language of a content item ("masterLanguage.name"), or null.
     internal static string ExtractMasterLanguage(string json) =>
@@ -1618,7 +1672,10 @@ public class ContentTransferService : IContentTransferService
                         n.GetString() is { Length: > 0 } code)
                         langs.Add(code);
         }
-        catch { }
+        catch
+        {
+            // malformed or unexpected JSON: fall through to the default result
+        }
         return langs;
     }
 
@@ -1631,7 +1688,10 @@ public class ContentTransferService : IContentTransferService
                 o.TryGetProperty("name", out var n) && n.ValueKind == JsonValueKind.String)
                 return n.GetString();
         }
-        catch { }
+        catch
+        {
+            // malformed or unexpected JSON: fall through to the default result
+        }
         return null;
     }
 
@@ -1647,12 +1707,12 @@ public class ContentTransferService : IContentTransferService
         if (node == null) return branchJson;
 
         foreach (var key in node.Select(kvp => kvp.Key).ToList())
-            if (node[key] is JsonObject prop && prop.ContainsKey("propertyDataType") &&
+            if (node[key] is JsonObject prop && prop.ContainsKey(PropertyDataTypeKey) &&
                 !cultureSpecificNames.Contains(key))
                 node.Remove(key);
 
-        node["parentLink"] = new JsonObject { ["guidValue"] = parentGuid.ToString() };
-        if (!string.IsNullOrEmpty(status)) node["status"] = status;
+        node[ParentLinkKey] = new JsonObject { [GuidValueKey] = parentGuid.ToString() };
+        if (!string.IsNullOrEmpty(status)) node[StatusKey] = status;
         return node.ToJsonString();
     }
 
@@ -1670,7 +1730,7 @@ public class ContentTransferService : IContentTransferService
     private static void InjectContentIds(JsonNode node, Dictionary<Guid, int?> targetIdMap) =>
         WalkJsonObjects(node, obj =>
         {
-            if (obj["guidValue"] is not JsonValue guidVal) return;
+            if (obj[GuidValueKey] is not JsonValue guidVal) return;
             try
             {
                 if (Guid.TryParse(guidVal.GetValue<string>(), out var guid) &&
@@ -1681,7 +1741,10 @@ public class ContentTransferService : IContentTransferService
                     obj["workId"] = 0;
                 }
             }
-            catch { }
+            catch
+            {
+                // malformed or unexpected JSON: fall through to the default result
+            }
         });
 
     private async Task<int?> GetTargetContentIdAsync(Guid guid, DxpEnvironmentConfig target, string targetToken)
@@ -1696,12 +1759,15 @@ public class ContentTransferService : IContentTransferService
         try
         {
             using var doc = JsonDocument.Parse(body);
-            if (doc.RootElement.TryGetProperty("contentLink", out var cl) &&
+            if (doc.RootElement.TryGetProperty(ContentLinkKey, out var cl) &&
                 cl.TryGetProperty("id", out var idProp) &&
                 idProp.ValueKind == JsonValueKind.Number)
                 return idProp.GetInt32();
         }
-        catch { }
+        catch
+        {
+            // malformed or unexpected JSON: fall through to the default result
+        }
         return null;
     }
 
@@ -1714,7 +1780,7 @@ public class ContentTransferService : IContentTransferService
             var content = _urlResolver.Route(new UrlBuilder(relPath));
             if (content != null) return content.ContentGuid;
         }
-        catch (Exception ex) { _logger.LogDebug("Local URL resolve failed for {Path}: {Error}", relPath, ex.Message); }
+        catch (Exception ex) { _logger.LogDebug(ex, "Local URL resolve failed for {Path}", relPath); }
         return null;
     }
 
@@ -1724,7 +1790,7 @@ public class ContentTransferService : IContentTransferService
     private async Task RecordInlineImageIdRemapAsync(
         string relPath, Guid imageGuid, DxpEnvironmentConfig target, string targetToken, Dictionary<int, int> map)
     {
-        var m = Regex.Match(relPath ?? "", @",,(\d+)");
+        var m = EmbeddedIdRegex().Match(relPath ?? "");
         if (!m.Success || !int.TryParse(m.Groups[1].Value, out var sourceId) || map.ContainsKey(sourceId))
             return;
         var targetId = await GetTargetContentIdAsync(imageGuid, target, targetToken);
@@ -1737,14 +1803,14 @@ public class ContentTransferService : IContentTransferService
     // get the GUID. Runs on the IContentLoader, consistent with the other local lookups here.
     private Guid? TryResolveByEmbeddedContentId(string path)
     {
-        var m = Regex.Match(path ?? "", @",,(\d+)");
+        var m = EmbeddedIdRegex().Match(path ?? "");
         if (!m.Success || !int.TryParse(m.Groups[1].Value, out var id)) return null;
         try
         {
             var content = _contentLoader.Get<IContent>(new ContentReference(id), LanguageSelector.AutoDetect(true));
             if (content != null && content.ContentGuid != Guid.Empty) return content.ContentGuid;
         }
-        catch (Exception ex) { _logger.LogDebug("Could not resolve embedded content id {Id}: {Error}", id, ex.Message); }
+        catch (Exception ex) { _logger.LogDebug(ex, "Could not resolve embedded content id {Id}", id); }
         return null;
     }
 
@@ -1762,7 +1828,7 @@ public class ContentTransferService : IContentTransferService
         try
         {
             using var doc = JsonDocument.Parse(body);
-            if (doc.RootElement.TryGetProperty("contentLink", out var cl) &&
+            if (doc.RootElement.TryGetProperty(ContentLinkKey, out var cl) &&
                 cl.TryGetProperty("url", out var urlProp) &&
                 urlProp.ValueKind == JsonValueKind.String)
             {
@@ -1771,8 +1837,34 @@ public class ContentTransferService : IContentTransferService
                 return Uri.TryCreate(fullUrl, UriKind.Absolute, out var uri) ? uri.AbsolutePath : fullUrl;
             }
         }
-        catch { }
+        catch
+        {
+            // malformed or unexpected JSON: fall through to the default result
+        }
         return null;
+    }
+
+    // Looks up a folder's concrete content type on the source, defaulting to ContentFolder when the
+    // folder can't be found or read.
+    private async Task<string> ResolveSourceFolderContentTypeAsync(string folderPath, string sourceBaseUrl, string sourceToken)
+    {
+        const string defaultContentType = "ContentFolder";
+        var sourceFolderGuid = await FindByUrlOnSourceAsync(folderPath, sourceBaseUrl, sourceToken);
+        if (!sourceFolderGuid.HasValue) return defaultContentType;
+
+        try
+        {
+            var folderJson = await ReadFromSourceAsync(sourceFolderGuid.Value, sourceBaseUrl, sourceToken);
+            using var doc = JsonDocument.Parse(folderJson);
+            if (doc.RootElement.TryGetProperty(ContentTypeKey, out var ct) && ct.ValueKind == JsonValueKind.Array)
+            {
+                var last = ct.EnumerateArray().LastOrDefault();
+                if (last.ValueKind == JsonValueKind.String && !string.IsNullOrEmpty(last.GetString()))
+                    return last.GetString();
+            }
+        }
+        catch { /* use default */ }
+        return defaultContentType;
     }
 
     // Walks the globalassets path segment-by-segment on the target, creating any folder that
@@ -1786,7 +1878,7 @@ public class ContentTransferService : IContentTransferService
         var parts = relFolderPath.Trim('/').Split('/');
 
         // Resolve the globalassets root folder on the target (must already exist)
-        var currentPath = "/globalassets/";
+        var currentPath = GlobalAssetsPath;
         var currentGuid = await FindByUrlOnTargetAsync(currentPath, target, targetToken);
         if (!currentGuid.HasValue)
         {
@@ -1810,31 +1902,15 @@ public class ContentTransferService : IContentTransferService
             }
 
             // Folder missing on target — look up its content type from source, then create it
-            string leafContentType = "ContentFolder";
-            var sourceFolderGuid = await FindByUrlOnSourceAsync(nextPath, sourceBaseUrl, sourceToken);
-            if (sourceFolderGuid.HasValue)
-            {
-                try
-                {
-                    var folderJson = await ReadFromSourceAsync(sourceFolderGuid.Value, sourceBaseUrl, sourceToken);
-                    using var doc = JsonDocument.Parse(folderJson);
-                    if (doc.RootElement.TryGetProperty("contentType", out var ct) && ct.ValueKind == JsonValueKind.Array)
-                    {
-                        var last = ct.EnumerateArray().LastOrDefault();
-                        if (last.ValueKind == JsonValueKind.String && !string.IsNullOrEmpty(last.GetString()))
-                            leafContentType = last.GetString();
-                    }
-                }
-                catch { /* use default */ }
-            }
+            var leafContentType = await ResolveSourceFolderContentTypeAsync(nextPath, sourceBaseUrl, sourceToken);
 
             var newFolderGuid = Guid.NewGuid();
             var folderCreateJson = new JsonObject
             {
-                ["parentLink"] = new JsonObject { ["guidValue"] = currentGuid.Value.ToString("D") },
+                [ParentLinkKey] = new JsonObject { [GuidValueKey] = currentGuid.Value.ToString("D") },
                 ["name"] = segment,
-                ["status"] = "Published",
-                ["contentType"] = new JsonArray(leafContentType)
+                [StatusKey] = PublishedStatus,
+                [ContentTypeKey] = new JsonArray(leafContentType)
             }.ToJsonString();
 
             _logger.LogDebug("Creating missing globalassets folder '{Segment}' at {Path} (parent={Parent})", segment, nextPath, currentGuid.Value);
@@ -1846,7 +1922,7 @@ public class ContentTransferService : IContentTransferService
             }
             catch (Exception ex)
             {
-                _logger.LogWarning("Failed to create globalassets folder '{Segment}': {Error} — uploading to parent instead", segment, ex.Message);
+                _logger.LogWarning(ex, "Failed to create globalassets folder '{Segment}' — uploading to parent instead", segment);
                 // currentGuid stays as the parent — best effort
             }
         }
@@ -1942,27 +2018,27 @@ public class ContentTransferService : IContentTransferService
                 href.Contains(sourceOrigin, StringComparison.OrdinalIgnoreCase))
             {
                 obj["href"] = await ResolveToTargetUrlAsync(
-                    href, obj["contentLink"] as JsonObject, sourceOrigin, targetOrigin, target, targetToken);
+                    href, obj[ContentLinkKey] as JsonObject, sourceOrigin, targetOrigin, target, targetToken);
             }
 
-            // PropertyUrl: { "value": "https://source/...", "propertyDataType": "PropertyUrl" }
-            if (obj["propertyDataType"] is JsonValue pdtVal &&
+            // PropertyUrl: { ValueKey: "https://source/...", PropertyDataTypeKey: "PropertyUrl" }
+            if (obj[PropertyDataTypeKey] is JsonValue pdtVal &&
                 string.Equals(pdtVal.GetValue<string>(), "PropertyUrl", StringComparison.OrdinalIgnoreCase) &&
-                obj["value"] is JsonValue urlVal && urlVal.TryGetValue(out string urlStr) &&
+                obj[ValueKey] is JsonValue urlVal && urlVal.TryGetValue(out string urlStr) &&
                 !string.IsNullOrEmpty(urlStr) &&
                 urlStr.Contains(sourceOrigin, StringComparison.OrdinalIgnoreCase))
             {
-                obj["value"] = await ResolveToTargetUrlAsync(
+                obj[ValueKey] = await ResolveToTargetUrlAsync(
                     urlStr, null, sourceOrigin, targetOrigin, target, targetToken);
             }
 
-            foreach (var child in obj.Select(kvp => kvp.Value).ToList())
-                if (child != null) await RelinkUrlsInNodeAsync(child, sourceOrigin, targetOrigin, target, targetToken);
+            foreach (var child in obj.Select(kvp => kvp.Value).Where(v => v != null).ToList())
+                await RelinkUrlsInNodeAsync(child, sourceOrigin, targetOrigin, target, targetToken);
         }
         else if (node is JsonArray arr)
         {
-            foreach (var item in arr)
-                if (item != null) await RelinkUrlsInNodeAsync(item, sourceOrigin, targetOrigin, target, targetToken);
+            foreach (var item in arr.Where(i => i != null))
+                await RelinkUrlsInNodeAsync(item, sourceOrigin, targetOrigin, target, targetToken);
         }
     }
 
@@ -1978,7 +2054,7 @@ public class ContentTransferService : IContentTransferService
     {
         // 1. GUID-based CDV lookup — survives URL-segment differences between environments
         if (contentLinkNode != null &&
-            Guid.TryParse(contentLinkNode["guidValue"]?.GetValue<string>(), out var linkedGuid))
+            Guid.TryParse(contentLinkNode[GuidValueKey]?.GetValue<string>(), out var linkedGuid))
         {
             var targetUrl = await GetTargetContentUrlViaCdvAsync(linkedGuid, target, targetToken);
             if (!string.IsNullOrEmpty(targetUrl))
@@ -2029,7 +2105,7 @@ public class ContentTransferService : IContentTransferService
     private static void CollectGuids(JsonElement element, List<Guid> guids, HashSet<Guid> seen) =>
         WalkJsonElements(element, obj =>
         {
-            if (obj.TryGetProperty("guidValue", out var gv) &&
+            if (obj.TryGetProperty(GuidValueKey, out var gv) &&
                 gv.ValueKind == JsonValueKind.String &&
                 Guid.TryParse(gv.GetString(), out var guid) &&
                 seen.Add(guid))
@@ -2130,12 +2206,15 @@ public class ContentTransferService : IContentTransferService
                 urlProp.ValueKind == JsonValueKind.String)
             {
                 var fullUrl = urlProp.GetString() ?? "";
-                return Uri.TryCreate(fullUrl, UriKind.Absolute, out var uri)
-                    ? uri.PathAndQuery
-                    : (fullUrl.StartsWith('/') ? fullUrl : null);
+                if (Uri.TryCreate(fullUrl, UriKind.Absolute, out var uri))
+                    return uri.PathAndQuery;
+                return fullUrl.StartsWith('/') ? fullUrl : null;
             }
         }
-        catch { }
+        catch
+        {
+            // malformed or unexpected JSON: fall through to the default result
+        }
         return null;
     }
 
@@ -2146,12 +2225,15 @@ public class ContentTransferService : IContentTransferService
             using var doc = JsonDocument.Parse(json);
             var root = doc.RootElement;
             if (!IsMediaContent(root)) return null;
-            if (root.TryGetProperty("language", out var lang) &&
+            if (root.TryGetProperty(LanguageKey, out var lang) &&
                 lang.TryGetProperty("link", out var link) &&
                 link.ValueKind == JsonValueKind.String)
                 return link.GetString();
         }
-        catch { }
+        catch
+        {
+            // malformed or unexpected JSON: fall through to the default result
+        }
         return null;
     }
 
@@ -2185,7 +2267,7 @@ public class ContentTransferService : IContentTransferService
         }
         catch (Exception ex)
         {
-            _logger.LogWarning("Could not create missing parent {Guid} on target: {Error}", parentGuid, ex.Message);
+            _logger.LogWarning(ex, "Could not create missing parent {Guid} on target", parentGuid);
         }
     }
 
@@ -2226,12 +2308,15 @@ public class ContentTransferService : IContentTransferService
         try
         {
             using var doc = JsonDocument.Parse(json);
-            if (doc.RootElement.TryGetProperty("parentLink", out var pl) &&
-                pl.TryGetProperty("guidValue", out var gv) &&
+            if (doc.RootElement.TryGetProperty(ParentLinkKey, out var pl) &&
+                pl.TryGetProperty(GuidValueKey, out var gv) &&
                 Guid.TryParse(gv.GetString(), out var guid))
                 return guid;
         }
-        catch { }
+        catch
+        {
+            // malformed or unexpected JSON: fall through to the default result
+        }
         return null;
     }
 
@@ -2251,7 +2336,10 @@ public class ContentTransferService : IContentTransferService
                 if (start > 0 && end > start) return msg[start..end];
             }
         }
-        catch { }
+        catch
+        {
+            // malformed or unexpected JSON: fall through to the default result
+        }
         return null;
     }
 
@@ -2272,7 +2360,10 @@ public class ContentTransferService : IContentTransferService
             var end = msg.IndexOf('\'', start);
             if (start > 0 && end > start) return msg[start..end];
         }
-        catch { }
+        catch
+        {
+            // malformed or unexpected JSON: fall through to the default result
+        }
         return null;
     }
 
@@ -2298,18 +2389,19 @@ public class ContentTransferService : IContentTransferService
             var node = JsonNode.Parse(propertyJson)?.AsObject();
             if (node == null) return null;
             // PropertyContentReference: { value: { guidValue: "..." } }
-            if (node["value"] is JsonObject val)
-            {
-                if (Guid.TryParse(val["guidValue"]?.GetValue<string>(), out var g)) return g;
-            }
+            if (node[ValueKey] is JsonObject val && Guid.TryParse(val[GuidValueKey]?.GetValue<string>(), out var g))
+                return g;
             // PropertyContentArea: { value: [ { contentLink: { guidValue: "..." } } ] }
-            if (node["value"] is JsonArray arr && arr.Count > 0)
+            if (node[ValueKey] is JsonArray arr && arr.Count > 0)
             {
-                var cl = arr[0]?.AsObject()?["contentLink"]?.AsObject();
-                if (cl != null && Guid.TryParse(cl["guidValue"]?.GetValue<string>(), out var g2)) return g2;
+                var cl = arr[0]?.AsObject()?[ContentLinkKey]?.AsObject();
+                if (cl != null && Guid.TryParse(cl[GuidValueKey]?.GetValue<string>(), out var g2)) return g2;
             }
         }
-        catch { }
+        catch
+        {
+            // malformed or unexpected JSON: fall through to the default result
+        }
         return null;
     }
 
@@ -2335,17 +2427,23 @@ public class ContentTransferService : IContentTransferService
                 using var doc = JsonDocument.Parse(srcJson);
                 isPage = IsPageContent(doc.RootElement);
             }
-            catch { }
+            catch
+            {
+                // malformed or unexpected JSON: fall through to the default result
+            }
         }
         else
         {
             // Fall back to property data type
             try
             {
-                var pdt = JsonNode.Parse(propertyJson)?.AsObject()?["propertyDataType"]?.GetValue<string>();
+                var pdt = JsonNode.Parse(propertyJson)?.AsObject()?[PropertyDataTypeKey]?.GetValue<string>();
                 isPage = pdt == "PropertyContentReference";
             }
-            catch { }
+            catch
+            {
+                // malformed or unexpected JSON: fall through to the default result
+            }
         }
 
         if (isPage)
@@ -2386,7 +2484,7 @@ public class ContentTransferService : IContentTransferService
             var stubNode = JsonNode.Parse(stubJson)?.AsObject();
             if (stubNode == null) return null;
             stubNode["name"] = "PLACEHOLDER";
-            stubNode["status"] = "Published";
+            stubNode[StatusKey] = PublishedStatus;
 
             var placeholderGuid = Guid.NewGuid();
             await WriteToTargetAsync(placeholderGuid, stubNode.ToJsonString(), target, targetToken);
@@ -2395,25 +2493,28 @@ public class ContentTransferService : IContentTransferService
         }
         catch (Exception ex)
         {
-            _logger.LogWarning("Could not create PLACEHOLDER for {SourceGuid}: {Error}", sourceRefGuid, ex.Message);
+            _logger.LogWarning(ex, "Could not create PLACEHOLDER for {SourceGuid}", sourceRefGuid);
             return null;
         }
     }
 
-    private static JsonNode BuildFallbackPropertyValue(string propertyJson, string fallbackGuid)
+    private static JsonObject BuildFallbackPropertyValue(string propertyJson, string fallbackGuid)
     {
         try
         {
             var node = JsonNode.Parse(propertyJson)?.AsObject();
             if (node == null) return null;
-            var pdt = node["propertyDataType"]?.GetValue<string>();
+            var pdt = node[PropertyDataTypeKey]?.GetValue<string>();
             if (pdt == "PropertyContentReference")
-                node["value"] = new JsonObject { ["guidValue"] = fallbackGuid };
+                node[ValueKey] = new JsonObject { [GuidValueKey] = fallbackGuid };
             else if (pdt == "PropertyContentArea")
-                node["value"] = new JsonArray { new JsonObject { ["contentLink"] = new JsonObject { ["guidValue"] = fallbackGuid }, ["displayOption"] = "" } };
+                node[ValueKey] = new JsonArray { new JsonObject { [ContentLinkKey] = new JsonObject { [GuidValueKey] = fallbackGuid }, ["displayOption"] = "" } };
             return node;
         }
-        catch { }
+        catch
+        {
+            // malformed or unexpected JSON: fall through to the default result
+        }
         return null;
     }
 
@@ -2425,7 +2526,10 @@ public class ContentTransferService : IContentTransferService
             if (node != null && node[propertyName] is JsonNode val)
                 return val.ToJsonString();
         }
-        catch { }
+        catch
+        {
+            // malformed or unexpected JSON: fall through to the default result
+        }
         return null;
     }
 
@@ -2459,11 +2563,14 @@ public class ContentTransferService : IContentTransferService
         {
             using var doc = JsonDocument.Parse(json);
             var root = doc.RootElement;
-            if (UrlContains(root, "/contentassets/")) return true;
-            if (root.TryGetProperty("parentLink", out var parentLink) && parentLink.ValueKind == JsonValueKind.Object &&
-                UrlContains(parentLink, "/contentassets/")) return true;
+            if (UrlContains(root, ContentAssetsPath)) return true;
+            if (root.TryGetProperty(ParentLinkKey, out var parentLink) && parentLink.ValueKind == JsonValueKind.Object &&
+                UrlContains(parentLink, ContentAssetsPath)) return true;
         }
-        catch { }
+        catch
+        {
+            // malformed or unexpected JSON: fall through to the default result
+        }
         return false;
     }
 
@@ -2480,7 +2587,7 @@ public class ContentTransferService : IContentTransferService
 
     private static bool IsPageContent(JsonElement root)
     {
-        if (root.TryGetProperty("contentType", out var ct) && ct.ValueKind == JsonValueKind.Array)
+        if (root.TryGetProperty(ContentTypeKey, out var ct) && ct.ValueKind == JsonValueKind.Array)
             foreach (var item in ct.EnumerateArray())
                 if (item.ValueKind == JsonValueKind.String &&
                     string.Equals(item.GetString(), "Page", StringComparison.OrdinalIgnoreCase))
@@ -2490,7 +2597,7 @@ public class ContentTransferService : IContentTransferService
 
     private static bool IsMediaContent(JsonElement root)
     {
-        if (root.TryGetProperty("contentType", out var ct) && ct.ValueKind == JsonValueKind.Array)
+        if (root.TryGetProperty(ContentTypeKey, out var ct) && ct.ValueKind == JsonValueKind.Array)
             foreach (var item in ct.EnumerateArray())
                 if (item.ValueKind == JsonValueKind.String &&
                     string.Equals(item.GetString(), "Media", StringComparison.OrdinalIgnoreCase))
@@ -2512,31 +2619,34 @@ public class ContentTransferService : IContentTransferService
             var root = doc.RootElement;
             if (root.TryGetProperty("name", out var nameProp))
                 name = nameProp.GetString();
-            if (root.TryGetProperty("language", out var langProp) && langProp.ValueKind == JsonValueKind.Object &&
+            if (root.TryGetProperty(LanguageKey, out var langProp) && langProp.ValueKind == JsonValueKind.Object &&
                 langProp.TryGetProperty("name", out var langName))
                 language = langName.GetString();
-            if (root.TryGetProperty("contentType", out var ct) && ct.ValueKind == JsonValueKind.Array)
+            if (root.TryGetProperty(ContentTypeKey, out var ct) && ct.ValueKind == JsonValueKind.Array)
                 foreach (var item in ct.EnumerateArray())
                     if (item.ValueKind == JsonValueKind.String && item.GetString() is string s)
                         contentTypes.Add(s);
         }
-        catch { }
+        catch
+        {
+            // malformed or unexpected JSON: fall through to the default result
+        }
 
         var obj = new JsonObject
         {
-            ["parentLink"] = new JsonObject { ["guidValue"] = parentGuid.ToString("D") },
+            [ParentLinkKey] = new JsonObject { [GuidValueKey] = parentGuid.ToString("D") },
             ["name"] = name ?? "content",
-            ["status"] = status,
-            ["contentType"] = contentTypes
+            [StatusKey] = status,
+            [ContentTypeKey] = contentTypes
         };
         if (!string.IsNullOrEmpty(language))
-            obj["language"] = new JsonObject { ["name"] = language };
+            obj[LanguageKey] = new JsonObject { ["name"] = language };
         return obj.ToJsonString();
     }
 
     // Builds the minimal JSON body that the Content Management API needs to create/update an asset.
     // Full source metadata causes 400s; only parentLink, the leaf contentType, name and status are required.
-    private static string BuildMinimalAssetJson(string sourceJson, Guid parentGuid, string status = "Published")
+    private static string BuildMinimalAssetJson(string sourceJson, Guid parentGuid, string status = PublishedStatus)
     {
         string name = null;
         string leafContentType = null;
@@ -2550,9 +2660,9 @@ public class ContentTransferService : IContentTransferService
             name = ResolveAssetFileName(root);
             // Preserve the source "Name in URL" so the media keeps the same URL on the target —
             // inline <img> srcs reference media by this segment, not by the Name (which can differ).
-            if (root.TryGetProperty("routeSegment", out var rs) && rs.ValueKind == JsonValueKind.String)
+            if (root.TryGetProperty(RouteSegmentKey, out var rs) && rs.ValueKind == JsonValueKind.String)
                 routeSegment = rs.GetString();
-            if (root.TryGetProperty("contentType", out var ct) && ct.ValueKind == JsonValueKind.Array)
+            if (root.TryGetProperty(ContentTypeKey, out var ct) && ct.ValueKind == JsonValueKind.Array)
             {
                 // Take the last (most-specific) type — e.g. ["Image","Media","ImageFile"] → "ImageFile"
                 foreach (var item in ct.EnumerateArray())
@@ -2560,18 +2670,21 @@ public class ContentTransferService : IContentTransferService
                         leafContentType = item.GetString();
             }
         }
-        catch { }
+        catch
+        {
+            // malformed or unexpected JSON: fall through to the default result
+        }
 
         var obj = new JsonObject
         {
-            ["parentLink"] = new JsonObject { ["guidValue"] = parentGuid.ToString("D") },
+            [ParentLinkKey] = new JsonObject { [GuidValueKey] = parentGuid.ToString("D") },
             ["name"] = name ?? "asset",
-            ["status"] = status
+            [StatusKey] = status
         };
         if (!string.IsNullOrEmpty(routeSegment))
-            obj["routeSegment"] = routeSegment;
+            obj[RouteSegmentKey] = routeSegment;
         if (!string.IsNullOrEmpty(leafContentType))
-            obj["contentType"] = new JsonArray(leafContentType);
+            obj[ContentTypeKey] = new JsonArray(leafContentType);
 
         return obj.ToJsonString();
     }
@@ -2582,11 +2695,14 @@ public class ContentTransferService : IContentTransferService
         {
             using var doc = JsonDocument.Parse(json);
             if (doc.RootElement.TryGetProperty("mimeType", out var mime) &&
-                mime.TryGetProperty("value", out var val) &&
+                mime.TryGetProperty(ValueKey, out var val) &&
                 val.ValueKind == JsonValueKind.String)
                 return val.GetString();
         }
-        catch { }
+        catch
+        {
+            // malformed or unexpected JSON: fall through to the default result
+        }
         return null;
     }
 
@@ -2597,7 +2713,10 @@ public class ContentTransferService : IContentTransferService
             using var doc = JsonDocument.Parse(json);
             return ResolveAssetFileName(doc.RootElement);
         }
-        catch { }
+        catch
+        {
+            // malformed or unexpected JSON: fall through to the default result
+        }
         return null;
     }
 
@@ -2611,14 +2730,14 @@ public class ContentTransferService : IContentTransferService
         if (!string.IsNullOrEmpty(name) && Path.HasExtension(name)) return name;
 
         string ext = null;
-        if (root.TryGetProperty("routeSegment", out var rs) && rs.ValueKind == JsonValueKind.String)
+        if (root.TryGetProperty(RouteSegmentKey, out var rs) && rs.ValueKind == JsonValueKind.String)
             ext = Path.GetExtension(rs.GetString() ?? "");
         if (string.IsNullOrEmpty(ext) && root.TryGetProperty("url", out var u) && u.ValueKind == JsonValueKind.String)
             ext = Path.GetExtension((u.GetString() ?? "").Split('?')[0]);
         if (string.IsNullOrEmpty(ext))
         {
             var mime = root.TryGetProperty("mimeType", out var mt) &&
-                       mt.TryGetProperty("value", out var mv) && mv.ValueKind == JsonValueKind.String
+                       mt.TryGetProperty(ValueKey, out var mv) && mv.ValueKind == JsonValueKind.String
                 ? mv.GetString() : null;
             ext = ExtensionForMimeType(mime);
         }
@@ -2718,7 +2837,7 @@ public class ContentTransferService : IContentTransferService
                         }
                         catch (Exception ex)
                         {
-                            _logger.LogWarning("Could not build fallback for required property '{Prop}' on {Guid}: {Error}", requiredProp, guid, ex.Message);
+                            _logger.LogWarning(ex, "Could not build fallback for required property '{Prop}' on {Guid}", requiredProp, guid);
                         }
                     }
 
@@ -2740,7 +2859,7 @@ public class ContentTransferService : IContentTransferService
                     var node = JsonNode.Parse(activeJson)?.AsObject();
                     if (node != null)
                     {
-                        node.Remove("status");
+                        node.Remove(StatusKey);
                         node.Remove("startPublish");
                         node.Remove("stopPublish");
                         activeJson = node.ToJsonString();
@@ -2779,14 +2898,11 @@ public class ContentTransferService : IContentTransferService
         catch { return (null, null); }
     }
 
-    private static DxpEnvironmentConfig ResolveEnvironment(DxpTransferSettings settings, string name) =>
-        name?.ToLowerInvariant() switch
-        {
-            "integration" => settings.Integration,
-            "preproduction" => settings.Preproduction,
-            "production" => settings.Production,
-            _ => null
-        };
-
     private static ContentReference ParseContentReference(string id) => ContentReferenceParser.Parse(id);
+
+    [GeneratedRegex(@"(?:src|href)=""([^""]+)""", RegexOptions.IgnoreCase)]
+    private static partial Regex InlineAssetUrlRegex();
+
+    [GeneratedRegex(@",,(\d+)")]
+    private static partial Regex EmbeddedIdRegex();
 }
