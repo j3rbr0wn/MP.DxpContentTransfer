@@ -29,7 +29,7 @@ DXP Content Transfer is a specialized tool for Optimizely CMS 12 that removes th
 ## Technical Requirements & Installation
 
 ### Requirements
-*   **Optimizely CMS 12** (.NET 8+)
+*   **Optimizely CMS 12** (.NET 10+)
 *   **Content Management API** and **Content Delivery API** must be enabled on both source and target environments.
 *   An **OpenID Connect client** (`client_credentials`) on each source and target environment, allowed both the `epi_content_management` and `epi_content_delivery` scopes.
 
